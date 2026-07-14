@@ -1,0 +1,4 @@
+# Host-local base-model assets. Never add these to Git.
+Qwen2.5-3B-Instruct/
+Qwen2.5-7B-Instruct/
+models--Qwen--Qwen2.5-7B-Instruct/
