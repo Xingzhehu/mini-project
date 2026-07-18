@@ -311,7 +311,11 @@ class ModelWrapper:
         interval = 2  # seconds
         for i in range(max_retries):
             try:
-                async with httpx.AsyncClient() as client:
+                # The API endpoint belongs to a Ray actor on the local cluster.
+                # Do not send this node-to-node health check through a user's
+                # HTTP(S) proxy: private Ray addresses are commonly absent from
+                # NO_PROXY, which makes a healthy local vLLM server look down.
+                async with httpx.AsyncClient(trust_env=False) as client:
                     response = await client.get(self.api_address + "/health", timeout=5)
                     if response.status_code == 200:
                         return

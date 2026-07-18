@@ -419,6 +419,29 @@ def make_envs(config):
     group_n = config.env.rollout.n if config.env.rollout.n > 0 else 1
     resources_per_worker = OmegaConf.to_container(config.env.resources_per_worker, resolve=True)
 
+    # =======================
+    # Native TCOD ALFWorld
+    # =======================
+    if "alfworld_tcod" in config.env.env_name.lower():
+        from .alfworld_tcod.envs import build_alfworld_envs
+        from .alfworld_tcod.manager import AlfWorldEnvironmentManager
+
+        _envs = build_alfworld_envs(
+            seed=config.env.seed,
+            env_num=config.data.train_batch_size,
+            group_n=group_n,
+            is_train=True,
+            env_config=config.env,
+        )
+        _val_envs = build_alfworld_envs(
+            seed=config.env.seed + 1000,
+            env_num=config.data.val_batch_size,
+            group_n=1,
+            is_train=False,
+            env_config=config.env,
+        )
+        return AlfWorldEnvironmentManager(_envs, config), AlfWorldEnvironmentManager(_val_envs, config)
+
     # ======================= 
     # InformalMath Training
     # ======================= 

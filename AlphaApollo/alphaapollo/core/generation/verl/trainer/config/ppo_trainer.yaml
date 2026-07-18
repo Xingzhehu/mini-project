@@ -247,6 +247,23 @@ algorithm:
   filter_groups: # DAPO from https://arxiv.org/abs/2503.14476
     enable: False
     max_num_gen_batches: 10
+  tcod:
+    variant: f2b # f2b, b2f, or vanilla
+    k_start: 1
+    growth_interval: 6
+    kl_coef: 1.0
+
+# Only used by algorithm.adv_estimator=tcod.  The teacher runs in a distinct
+# Ray actor and scores student ids; it is never a PPO reference policy.
+teacher:
+  model_path: null
+  dtype: bfloat16
+  num_gpus: 1
+  num_cpus: 1
+  tensor_parallel_size: 1
+  gpu_memory_utilization: 0.90
+  strict_tokenizer_match: true
+  trust_remote_code: false
 
 trainer:
   balance_batch: True
@@ -326,3 +343,6 @@ env:
   webshop:
     use_small: True
     human_goals: False
+  alfworld:
+    root: null
+    history_length: 2

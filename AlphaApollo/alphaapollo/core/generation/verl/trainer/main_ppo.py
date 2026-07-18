@@ -67,6 +67,22 @@ class TaskRunner:
         tokenizer = hf_tokenizer(local_path, trust_remote_code=trust_remote_code)
         processor = hf_processor(local_path, trust_remote_code=trust_remote_code, use_fast=True)  # used for multimodal LLM, could be none
 
+        # TCOD owns a frozen, separately scheduled teacher.  It is deliberately
+        # not a reference policy: its only public operation is scoring the exact
+        # ids emitted by the student rollout.
+        tcod_enabled = str(config.algorithm.adv_estimator) == "tcod"
+        teacher_scorer = None
+        if tcod_enabled:
+            if not config.get("teacher") or not config.teacher.get("model_path"):
+                raise ValueError("algorithm.adv_estimator=tcod requires teacher.model_path")
+            from verl.workers.teacher_logprob_worker import TeacherLogprobWorker, tokenizer_fingerprint
+
+            teacher_config = OmegaConf.to_container(config.teacher, resolve=True)
+            teacher_scorer = ray.remote(TeacherLogprobWorker).options(
+                num_cpus=float(teacher_config.get("num_cpus", 1)),
+                num_gpus=float(teacher_config.get("num_gpus", 1)),
+            ).remote(teacher_config, tokenizer_fingerprint(tokenizer))
+
         # vllm early verify
         if config.actor_rollout_ref.rollout.name in ["vllm"]:
             from verl.utils.vllm_utils import is_version_ge
@@ -102,9 +118,19 @@ class TaskRunner:
             Role.Critic: ray.remote(CriticWorker),
         }
 
-        global_pool_id = "global_pool"
+        global_pool_id = "student_pool" if tcod_enabled else "global_pool"
+        student_gpus_per_node = config.trainer.n_gpus_per_node
+        if tcod_enabled:
+            student_gpus_per_node = int(
+                config.trainer.get(
+                    "student_n_gpus_per_node",
+                    config.trainer.n_gpus_per_node - int(config.teacher.get("num_gpus", 1)),
+                )
+            )
+            if student_gpus_per_node < 1:
+                raise ValueError("TCOD must reserve at least one GPU for the student actor/rollout worker.")
         resource_pool_spec = {
-            global_pool_id: [config.trainer.n_gpus_per_node] * config.trainer.nnodes,
+            global_pool_id: [student_gpus_per_node] * config.trainer.nnodes,
         }
         mapping = {
             Role.ActorRollout: global_pool_id,
@@ -175,9 +201,14 @@ class TaskRunner:
             traj_collector=traj_collector,
             envs=envs,
             val_envs=val_envs,
+            teacher_scorer=teacher_scorer,
         )
-        trainer.init_workers()
-        trainer.fit()
+        try:
+            trainer.init_workers()
+            trainer.fit()
+        finally:
+            if teacher_scorer is not None:
+                ray.kill(teacher_scorer, no_restart=True)
 
 
 def create_rl_dataset(data_paths, data_config, tokenizer, processor):

@@ -1,0 +1,10 @@
+{
+  "alfworld_root": "/data3/zlh/huchenhao/codes/taska/alfworld",
+  "counts": {
+    "train.jsonl": 3553,
+    "train_expert.jsonl": 3553,
+    "train_hard.jsonl": 121,
+    "test.jsonl": 140,
+    "test_unseen.jsonl": 134
+  }
+}

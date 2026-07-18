@@ -61,7 +61,7 @@ from verl.utils.torch_functional import masked_mean
 from verl.utils.tracking import ValidationGenerationsLogger
 from verl.workers.rollout.async_server import AsyncLLMServerManager
 
-from alphaapollo.core.multi_turn_rollout import TrajectoryCollector, adjust_batch
+from alphaapollo.core.generation.multi_turn_rollout import TrajectoryCollector, adjust_batch
 
 WorkerType = Type[Worker]
 
@@ -78,6 +78,7 @@ class Role(Enum):
     RefPolicy = 4
     RewardModel = 5
     ActorRolloutRef = 6
+    Teacher = 7
 
 
 class AdvantageEstimator(str, Enum):
@@ -92,6 +93,7 @@ class AdvantageEstimator(str, Enum):
     REMAX = "remax"
     RLOO = "rloo"
     GRPO_PASSK = "grpo_passk"
+    TCOD = "tcod"
 
 
 @dataclass
@@ -239,6 +241,13 @@ def compute_response_mask(data: DataProto):
     return attention_mask[:, -response_length:]
 
 
+def compute_tcod_advantage_from_log_probs(teacher_log_probs, old_log_probs, response_mask, kl_coef: float):
+    """Pure TCOD token-level objective, kept separate for numerical tests."""
+    mask = response_mask.to(old_log_probs.dtype)
+    advantages = float(kl_coef) * (teacher_log_probs - old_log_probs) * mask
+    return advantages, advantages.clone()
+
+
 def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_repeat=1, multi_turn=False, norm_adv_by_std_in_grpo=True, step_advantage_w=1.0, **kwargs):
     """Compute advantage estimates for policy optimization.
 
@@ -262,7 +271,20 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
         data.batch["response_mask"] = compute_response_mask(data)
     # prepare response group
     # TODO: add other ways to estimate advantages
-    if adv_estimator == AdvantageEstimator.GAE:
+    if adv_estimator == AdvantageEstimator.TCOD:
+        teacher_log_probs = data.batch["teacher_log_probs"]
+        old_log_probs = data.batch["old_log_probs"]
+        response_mask = data.batch["response_mask"].to(old_log_probs.dtype)
+        teacher_mask = data.batch["teacher_response_mask"] if "teacher_response_mask" in data.batch else response_mask
+        teacher_mask = teacher_mask.to(old_log_probs.dtype)
+        mask = response_mask * teacher_mask
+        kl_coef = float(kwargs.get("tcod_kl_coef", 1.0))
+        advantages, returns = compute_tcod_advantage_from_log_probs(
+            teacher_log_probs, old_log_probs, mask, kl_coef
+        )
+        data.batch["advantages"] = advantages
+        data.batch["returns"] = returns
+    elif adv_estimator == AdvantageEstimator.GAE:
         advantages, returns = core_algos.compute_gae_advantage_return(
             token_level_rewards=data.batch["token_level_rewards"],
             values=data.batch["values"],
@@ -391,6 +413,7 @@ class RayPPOTrainer:
         traj_collector: TrajectoryCollector = None,
         envs=None,
         val_envs=None,
+        teacher_scorer=None,
     ):
         """Initialize distributed PPO trainer with Ray backend."""
 
@@ -402,6 +425,8 @@ class RayPPOTrainer:
         self.envs = envs
         self.val_envs = val_envs
         self.traj_collector = traj_collector
+        self.teacher_scorer = teacher_scorer
+        self.is_tcod = config.algorithm.adv_estimator == AdvantageEstimator.TCOD
 
         self.hybrid_engine = config.actor_rollout_ref.hybrid_engine
         assert self.hybrid_engine, "Currently, only support hybrid engine"
@@ -425,7 +450,11 @@ class RayPPOTrainer:
         if config.algorithm.use_kl_in_reward:
             self.kl_ctrl_in_reward = core_algos.get_kl_controller(config.algorithm.kl_ctrl)
 
-        if self.config.algorithm.adv_estimator == AdvantageEstimator.GAE:
+        if self.is_tcod:
+            if teacher_scorer is None:
+                raise ValueError("Native TCOD requires a dedicated teacher_scorer.")
+            self.use_critic = False
+        elif self.config.algorithm.adv_estimator == AdvantageEstimator.GAE:
             self.use_critic = True
         elif self.config.algorithm.adv_estimator in [
             AdvantageEstimator.GRPO,
@@ -442,10 +471,72 @@ class RayPPOTrainer:
         self._validate_config()
         self._create_dataloader(train_dataset, val_dataset, collate_fn, train_sampler)
 
+    def _score_tcod_teacher(self, batch: DataProto):
+        """Score the exact unpadded student token sequence with the frozen teacher."""
+        if "prompts" not in batch.batch:
+            raise KeyError("TCOD requires `prompts` in the rollout batch for token alignment.")
+        prompts = batch.batch["prompts"]
+        responses = batch.batch["responses"]
+        attention_mask = batch.batch["attention_mask"]
+        response_mask = batch.batch["response_mask"].bool()
+        prompt_width = prompts.size(1)
+        response_width = responses.size(1)
+        prompt_start = attention_mask.size(1) - response_width - prompt_width
+        if prompt_start < 0:
+            raise ValueError("TCOD cannot align prompt ids with the rollout attention mask.")
+        prompt_mask = attention_mask[:, prompt_start : prompt_start + prompt_width].bool()
+
+        sequences = []
+        prompt_lengths = []
+        response_positions = []
+        for row in range(responses.size(0)):
+            prompt_ids = prompts[row][prompt_mask[row]].detach().cpu().tolist()
+            positions = torch.nonzero(response_mask[row], as_tuple=False).flatten().detach().cpu().tolist()
+            response_ids = responses[row][response_mask[row]].detach().cpu().tolist()
+            if not prompt_ids or not response_ids:
+                raise ValueError("TCOD requires non-empty prompt and response token sequences.")
+            sequences.append(prompt_ids + response_ids)
+            prompt_lengths.append(len(prompt_ids))
+            response_positions.append(positions)
+
+        payload = {
+            "sequences": sequences,
+            "prompt_lengths": prompt_lengths,
+            "response_positions": response_positions,
+            "response_width": response_width,
+        }
+        teacher_values = ray.get(self.teacher_scorer.score.remote(payload))
+        teacher_log_probs = torch.tensor(
+            teacher_values,
+            dtype=batch.batch["old_log_probs"].dtype,
+            device=batch.batch["old_log_probs"].device,
+        )
+        if teacher_log_probs.shape != batch.batch["old_log_probs"].shape:
+            raise ValueError(
+                "Teacher log-prob tensor shape does not match the student response tensor: "
+                f"teacher={tuple(teacher_log_probs.shape)}, student={tuple(batch.batch['old_log_probs'].shape)}"
+            )
+        teacher_mask = response_mask.to(dtype=teacher_log_probs.dtype)
+        batch.batch["teacher_log_probs"] = teacher_log_probs
+        batch.batch["teacher_response_mask"] = teacher_mask
+
+        token_kl = (batch.batch["old_log_probs"] - teacher_log_probs) * teacher_mask
+        valid_tokens = teacher_mask.sum().clamp_min(1.0)
+        metrics = {
+            "tcod/token_kl": (token_kl.sum() / valid_tokens).detach().item(),
+            "tcod/trajectory_kl": token_kl.sum(dim=-1).mean().detach().item(),
+        }
+        for key in ("curriculum_k", "expert_prefix_len", "student_turn_index", "truncated"):
+            if key in batch.non_tensor_batch:
+                values = np.asarray(batch.non_tensor_batch[key])
+                metrics[f"tcod/{key}_mean"] = float(values.astype(np.float32).mean())
+        return batch, metrics
+
     def _validate_config(self):
         config = self.config
         # number of GPUs total
-        n_gpus = config.trainer.n_gpus_per_node * config.trainer.nnodes
+        n_gpus_per_node = config.trainer.get("student_n_gpus_per_node", config.trainer.n_gpus_per_node) if self.is_tcod else config.trainer.n_gpus_per_node
+        n_gpus = n_gpus_per_node * config.trainer.nnodes
 
         # 1. Check total batch size for data correctness
         real_train_batch_size = config.data.train_batch_size * config.actor_rollout_ref.rollout.n
@@ -1068,6 +1159,7 @@ class RayPPOTrainer:
                                                                 actor_rollout_wg=self.actor_rollout_wg,
                                                                 envs=self.envs,
                                                                 is_train=True,
+                                                                training_step=self.global_steps,
                                                                 )
                     if self.config.algorithm.adv_estimator == AdvantageEstimator.REMAX:
                         with _timer("gen_max", timing_raw):
@@ -1105,15 +1197,20 @@ class RayPPOTrainer:
                     batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
 
                     with _timer("reward", timing_raw):
-                        # compute reward model score
-                        if self.use_rm:
-                            reward_tensor = self.rm_wg.compute_rm_score(batch)
-                            batch = batch.union(reward_tensor)
-
-                        if self.config.reward_model.launch_reward_fn_async:
-                            future_reward = compute_reward_async.remote(batch, self.config, self.tokenizer)
+                        if self.is_tcod:
+                            # TCOD's optimization target is teacher/student token KL only.
+                            reward_tensor = torch.zeros_like(batch.batch["responses"], dtype=torch.float32)
+                            reward_extra_infos_dict = {}
                         else:
-                            reward_tensor, reward_extra_infos_dict = compute_reward(batch, self.reward_fn)
+                            # compute reward model score
+                            if self.use_rm:
+                                reward_tensor = self.rm_wg.compute_rm_score(batch)
+                                batch = batch.union(reward_tensor)
+
+                            if self.config.reward_model.launch_reward_fn_async:
+                                future_reward = compute_reward_async.remote(batch, self.config, self.tokenizer)
+                            else:
+                                reward_tensor, reward_extra_infos_dict = compute_reward(batch, self.reward_fn)
 
                     # recompute old_log_probs
                     with _timer("old_log_prob", timing_raw):
@@ -1126,6 +1223,11 @@ class RayPPOTrainer:
                         metrics.update(old_log_prob_metrics)
                         old_log_prob.batch.pop("entropys")
                         batch = batch.union(old_log_prob)
+
+                        if self.is_tcod:
+                            with _timer("teacher_log_prob", timing_raw):
+                                batch, teacher_metrics = self._score_tcod_teacher(batch)
+                            metrics.update(teacher_metrics)
 
                         if "rollout_log_probs" in batch.batch.keys():
                             # TODO: we may want to add diff of probs too.
@@ -1169,7 +1271,7 @@ class RayPPOTrainer:
                     with _timer("adv", timing_raw):
                         # we combine with rule-based rm
                         reward_extra_infos_dict: dict[str, list]
-                        if self.config.reward_model.launch_reward_fn_async:
+                        if (not self.is_tcod) and self.config.reward_model.launch_reward_fn_async:
                             reward_tensor, reward_extra_infos_dict = ray.get(future_reward)
                         batch.batch["token_level_scores"] = reward_tensor
 
@@ -1178,14 +1280,14 @@ class RayPPOTrainer:
                             batch.non_tensor_batch.update({k: np.array(v) for k, v in reward_extra_infos_dict.items()})
 
                         # compute rewards. apply_invalid_action_penalty if available
-                        if self.config.actor_rollout_ref.actor.get('use_invalid_action_penalty', True):
+                        if (not self.is_tcod) and self.config.actor_rollout_ref.actor.get('use_invalid_action_penalty', True):
                             batch, invalid_metrics = apply_invalid_action_penalty(batch,
                                                                                   invalid_action_penalty_coef=self.config.actor_rollout_ref.actor.invalid_action_penalty_coef,
                                                                                   )
                             metrics.update(invalid_metrics)
 
                         # compute rewards. apply_kl_penalty if available
-                        if self.config.algorithm.use_kl_in_reward:
+                        if (not self.is_tcod) and self.config.algorithm.use_kl_in_reward:
                             batch, kl_metrics = apply_kl_penalty(batch, kl_ctrl=self.kl_ctrl_in_reward, kl_penalty=self.config.algorithm.kl_penalty)
                             metrics.update(kl_metrics)
                         else:
@@ -1206,6 +1308,7 @@ class RayPPOTrainer:
                             use_pf_ppo=self.config.algorithm.use_pf_ppo,
                             pf_ppo_reweight_method=self.config.algorithm.pf_ppo.reweight_method,
                             pf_ppo_weight_pow=self.config.algorithm.pf_ppo.weight_pow,
+                            tcod_kl_coef=self.config.algorithm.get("tcod", {}).get("kl_coef", 1.0),
                         )
 
                     # update critic

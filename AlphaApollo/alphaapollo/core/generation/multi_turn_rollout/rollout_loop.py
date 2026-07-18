@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from copy import deepcopy
+
 import torch
 import numpy as np
 from verl import DataProto
@@ -27,6 +29,42 @@ from alphaapollo.core.environments import EnvironmentManagerBase
 from typing import List, Dict
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 
+
+class TCODCurriculumScheduler:
+    """Compute the native TCOD temporal depth for one trainer update."""
+
+    def __init__(self, config):
+        self.enabled = str(config.algorithm.adv_estimator) == "tcod"
+        self.max_env_steps = int(config.env.max_steps)
+        tcod = config.algorithm.get("tcod", {})
+        self.variant = str(tcod.get("variant", "f2b")).lower()
+        self.k_start = int(tcod.get("k_start", 1))
+        self.growth_interval = int(tcod.get("growth_interval", 6))
+        if self.enabled and self.variant not in {"f2b", "b2f", "vanilla"}:
+            raise ValueError(f"Unsupported TCOD curriculum variant: {self.variant}")
+        if self.enabled and (self.k_start < 1 or self.growth_interval < 1):
+            raise ValueError("TCOD k_start and growth_interval must both be positive.")
+
+    def depth(self, global_step: int, is_train: bool) -> int:
+        if not self.enabled or not is_train or self.variant == "vanilla":
+            return self.max_env_steps
+        return min(self.max_env_steps, self.k_start + int(global_step) // self.growth_interval)
+
+    def prepare_reset_kwargs(self, env_kwargs, global_step: int, is_train: bool):
+        if env_kwargs is None:
+            raise ValueError("Native TCOD requires ALFWorld env_kwargs in the dataset.")
+        k = self.depth(global_step, is_train)
+        prepared = []
+        for item in env_kwargs:
+            record = deepcopy(item)
+            actions = list(record.get("actions", []))
+            prefix_len = 0
+            if self.enabled and is_train and self.variant == "b2f":
+                prefix_len = max(0, min(max(len(actions) - 1, 0), len(actions) - k))
+            record["_tcod_prefix_len"] = prefix_len
+            prepared.append(record)
+        return prepared, k
+
 class TrajectoryCollector:
     def __init__(self, config, tokenizer: PreTrainedTokenizer, processor=None):
         """
@@ -40,6 +78,7 @@ class TrajectoryCollector:
         self.config = config
         self.tokenizer = tokenizer
         self.processor = processor
+        self.tcod_scheduler = TCODCurriculumScheduler(config)
 
     def preprocess_single_sample(
         self,
@@ -276,6 +315,8 @@ class TrajectoryCollector:
             gen_batch: DataProto, 
             actor_rollout_wg, 
             envs: EnvironmentManagerBase,
+            training_step: int = 0,
+            is_train: bool = True,
             ) -> DataProto:
         """
         Collects trajectories through parallel agent-environment agent_loop.
@@ -297,7 +338,10 @@ class TrajectoryCollector:
         # Initial observations from the environment
         # obs, infos = envs.reset(kwargs=gen_batch.non_tensor_batch.pop('env_kwargs', None))
         env_kwargs = gen_batch.non_tensor_batch.get("env_kwargs", None)
-        obs, infos = envs.reset(kwargs=env_kwargs)
+        reset_kwargs, curriculum_k = self.tcod_scheduler.prepare_reset_kwargs(
+            env_kwargs, global_step=training_step, is_train=is_train
+        ) if self.tcod_scheduler.enabled else (env_kwargs, self.config.env.max_steps)
+        obs, infos = envs.reset(kwargs=reset_kwargs)
 
         lenght_obs = len(obs['text']) if obs['text'] is not None else len(obs['image'])
         assert len(gen_batch.batch) == lenght_obs, f"gen_batch size {len(gen_batch.batch)} does not match obs size {lenght_obs}"
@@ -312,15 +356,21 @@ class TrajectoryCollector:
         else: # no env grouping, set all to the same uid
             uid = str(uuid.uuid4())
             uid_batch = np.array([uid for _ in range(len(gen_batch.batch))], dtype=object)
-        is_done = np.zeros(batch_size, dtype=bool)
+        is_done = np.array([bool(info.get("replay_done", False)) for info in infos], dtype=bool)
         traj_uid = np.array([str(uuid.uuid4()) for _ in range(batch_size)], dtype=object)
         total_batch_list = [[] for _ in range(batch_size)]
         total_infos = [[] for _ in range(batch_size)]
         episode_lengths = np.zeros(batch_size, dtype=np.float32)
         episode_rewards = np.zeros(batch_size, dtype=np.float32)
         tool_callings = np.zeros(batch_size, dtype=np.float32)
+        # F2B/B2F collect exactly the curriculum depth of *student* turns.
+        # Validation and vanilla distillation always use the full episode cap.
+        max_student_turns = curriculum_k if self.tcod_scheduler.enabled else self.config.env.max_steps
+        expert_prefix_lens = np.array(
+            [int(info.get("expert_prefix_len", 0)) for info in infos], dtype=np.int32
+        )
         # Trajectory collection loop
-        for _step in range(self.config.env.max_steps):
+        for _step in range(max_student_turns):
             # TODO: modify the active_mask to threshold the rollout based on the top-reward index. 
             active_masks = np.logical_not(is_done)
 
@@ -349,6 +399,10 @@ class TrajectoryCollector:
 
             batch.non_tensor_batch['uid'] = uid_batch
             batch.non_tensor_batch['traj_uid'] = traj_uid
+            if self.tcod_scheduler.enabled:
+                batch.non_tensor_batch['curriculum_k'] = np.full(batch_size, curriculum_k, dtype=np.int32)
+                batch.non_tensor_batch['expert_prefix_len'] = expert_prefix_lens.copy()
+                batch.non_tensor_batch['student_turn_index'] = np.full(batch_size, _step, dtype=np.int32)
 
             batch = batch.union(batch_output)
             
@@ -397,6 +451,12 @@ class TrajectoryCollector:
             assert len(rewards) == batch_size, f"env should return rewards for all environments, got {len(rewards)} rewards for {batch_size} environments"
             batch.non_tensor_batch['rewards'] = torch_to_numpy(rewards, is_object=True)
             batch.non_tensor_batch['active_masks'] = torch_to_numpy(active_masks, is_object=True)
+            if self.tcod_scheduler.enabled:
+                is_truncated = np.logical_and(
+                    active_masks,
+                    np.logical_and(_step + 1 >= max_student_turns, np.logical_not(dones)),
+                )
+                batch.non_tensor_batch['truncated'] = is_truncated.astype(bool)
             
             # Update episode lengths for active environments
             batch_list: list[dict] = to_list_of_dict(batch)
@@ -431,6 +491,7 @@ class TrajectoryCollector:
             gen_batch: DataProto, 
             actor_rollout_wg, 
             envs: EnvironmentManagerBase,
+            training_step: int = 0,
             ) -> DataProto:
         """
         Conduct dynamic rollouts until a target batch size is met. 
@@ -468,6 +529,8 @@ class TrajectoryCollector:
                 gen_batch=gen_batch,
                 actor_rollout_wg=actor_rollout_wg,
                 envs=envs,
+                training_step=training_step,
+                is_train=True,
             )
             batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings = filter_group_data(batch_list=batch_list, 
                                                                                                 episode_rewards=episode_rewards, 
@@ -500,6 +563,7 @@ class TrajectoryCollector:
             actor_rollout_wg, 
             envs: EnvironmentManagerBase,
             is_train: bool = True,
+            training_step: int = 0,
             ) -> DataProto:
         """
         Select and run the appropriate rollout loop (dynamic or vanilla).
@@ -524,6 +588,7 @@ class TrajectoryCollector:
                 gen_batch=gen_batch,
                 actor_rollout_wg=actor_rollout_wg,
                 envs=envs,
+                training_step=training_step,
             )
         else:
             # Vanilla Sampling   
@@ -532,6 +597,8 @@ class TrajectoryCollector:
                 gen_batch=gen_batch,
                 actor_rollout_wg=actor_rollout_wg,
                 envs=envs,
+                training_step=training_step,
+                is_train=is_train,
             )
 
         assert len(total_batch_list) == len(total_episode_rewards)

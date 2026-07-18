@@ -2,3 +2,13 @@
 Qwen2.5-3B-Instruct/
 Qwen2.5-7B-Instruct/
 models--Qwen--Qwen2.5-7B-Instruct/
+
+# Local models, generated training artifacts, and Python caches.
+/models/
+**/outputs/
+**/__pycache__/
+**/.hf_cache/
+
+# Downloaded ALFWorld assets and detector checkpoints.
+/codes/taska/alfworld/json_2.1.1/
+/codes/taska/alfworld/detectors/

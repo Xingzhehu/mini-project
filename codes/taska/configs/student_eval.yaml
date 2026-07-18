@@ -1,0 +1,59 @@
+# TCOD paper evaluation: Appendix D.4 / E.1 prompt workflow and test splits.
+mode: bench
+project: ALFWORLD_TCOD_QWEN3
+name: ${oc.env:EVAL_NAME}
+checkpoint_root_dir: ${oc.env:OUTPUT_ROOT}
+
+model:
+  model_path: ${oc.env:STUDENT_MODEL}
+  max_prompt_tokens: 10240
+  max_response_tokens: 4096
+
+cluster:
+  node_num: 1
+  gpu_per_node: 1
+  ray_address: ${oc.env:RAY_ADDRESS}
+
+buffer:
+  explorer_input:
+    eval_tasksets:
+      - name: alfworld_seen
+        storage_type: file
+        path: ${oc.env:ALFWORLD_DATA_DIR}/test.jsonl
+        split: test
+        format: {prompt_key: game_file}
+        rollout_args: {temperature: 0.4, top_p: 1.0, top_k: -1, logprobs: 0}
+        workflow_args: {max_env_steps: 30}
+      - name: alfworld_unseen
+        storage_type: file
+        path: ${oc.env:ALFWORLD_DATA_DIR}/test_unseen.jsonl
+        split: test
+        format: {prompt_key: game_file}
+        rollout_args: {temperature: 0.4, top_p: 1.0, top_k: -1, logprobs: 0}
+        workflow_args: {max_env_steps: 30}
+      - name: alfworld_hard
+        storage_type: file
+        path: ${oc.env:ALFWORLD_DATA_DIR}/train_hard.jsonl
+        split: test
+        format: {prompt_key: game_file}
+        rollout_args: {temperature: 0.4, top_p: 1.0, top_k: -1, logprobs: 0}
+        workflow_args: {max_env_steps: 30}
+    default_workflow_type: paper_alfworld_eval.PaperAlfworldEvalWorkflow
+
+explorer:
+  env_vars: {TMPDIR: "${oc.env:TMPDIR}", TMP: "${oc.env:TMPDIR}", TEMP: "${oc.env:TMPDIR}", RAY_TMPDIR: "${oc.env:RAY_TMPDIR}"}
+  runner_per_model: 8
+  max_timeout: 3600
+  rollout_model:
+    engine_num: 1
+    tensor_parallel_size: 1
+    enforce_eager: true
+    enable_prefix_caching: false
+    enable_chunked_prefill: true
+    gpu_memory_utilization: 0.75
+    dtype: bfloat16
+    seed: 42
+    enable_thinking: false
+
+monitor:
+  monitor_type: tensorboard

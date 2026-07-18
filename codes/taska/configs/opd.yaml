@@ -1,0 +1,115 @@
+# Official TCOD ALFWorld OPD hyperparameters; topology uses four idle GPUs.
+mode: both
+project: ALFWORLD_TCOD_QWEN3
+name: opd
+checkpoint_root_dir: ${oc.env:OUTPUT_ROOT}
+continue_from_checkpoint: false
+
+algorithm:
+  sample_strategy: staleness_control
+  sample_strategy_args: {max_staleness: 2}
+  algorithm_type: on_policy_distill
+  advantage_fn: multi_turn_opd
+  repeat_times: 1
+  advantage_fn_args: {kl_coef: 1.0}
+  optimizer: {lr: 1.0e-6}
+
+model:
+  model_path: ${oc.env:STUDENT_BASE_MODEL}
+  max_prompt_tokens: 10240
+  max_response_tokens: 512
+
+cluster:
+  node_num: 1
+  gpu_per_node: 4
+  ray_address: ${oc.env:RAY_ADDRESS}
+
+buffer:
+  total_steps: 250
+  batch_size: 16
+  train_batch_size: 64
+  explorer_input:
+    taskset:
+      name: alfworld
+      storage_type: file
+      path: ${oc.env:ALFWORLD_DATA_DIR}/train_expert.jsonl
+      split: train
+      format: {prompt_key: game_file}
+      rollout_args: {temperature: 1.0, logprobs: 0}
+      workflow_args: {max_env_steps: 30}
+    # Official configs evaluate every five updates on a fixed 10-task seen subset.
+    eval_tasksets:
+      - name: alfworld_seen_during_train
+        storage_type: file
+        path: ${oc.env:ALFWORLD_DATA_DIR}/test.jsonl
+        split: test
+        total_steps: 10
+        task_selector: {selector_type: random, seed: 42}
+        format: {prompt_key: game_file}
+        rollout_args: {temperature: 0.4, logprobs: 0}
+        workflow_args: {max_env_steps: 30}
+    default_workflow_type: OPD_alfworld_workflow
+  trainer_input:
+    experience_buffer:
+      name: opd_buffer
+      storage_type: queue
+      path: sqlite:///${oc.env:RUN_DIR}/buffers/opd.db
+
+explorer:
+  eval_interval: 5
+  runner_per_model: 16
+  max_timeout: 3600
+  rollout_model:
+    engine_num: 1
+    tensor_parallel_size: 1
+    enable_thinking: false
+    enable_prefix_caching: false
+    enforce_eager: true
+    dtype: bfloat16
+    seed: 42
+    gpu_memory_utilization: 0.7
+    enable_chunked_prefill: true
+    ray_namespace: ALFWORLD_TCOD_QWEN3/opd
+  auxiliary_models:
+    - model_path: ${oc.env:TEACHER_MODEL}
+      engine_num: 1
+      # TP=2 fails in this host's Ray 2.56/vLLM 0.10.2 nested placement group.
+      # The 30B-A3B teacher fits on one 80GB GPU; the released two-GPU budget
+      # is then available to the FSDP student trainer.
+      tensor_parallel_size: 1
+      enable_thinking: false
+      enable_prefix_caching: false
+      enforce_eager: true
+      dtype: bfloat16
+      seed: 42
+      max_model_len: 20480
+      max_prompt_tokens: 16384
+      max_response_tokens: 512
+      gpu_memory_utilization: 0.90
+      ray_namespace: ALFWORLD_TCOD_QWEN3/opd
+  env_vars: {TMPDIR: /dev/shm/tmp, RAY_TMPDIR: /dev/shm/ray_tmp}
+
+synchronizer: {sync_method: nccl, sync_style: dynamic_by_explorer, sync_interval: 1, sync_timeout: 3600}
+trainer:
+  total_steps: 250
+  save_interval: 250
+  save_hf_checkpoint: last
+  grad_clip: 1.0
+  use_dynamic_bsz: true
+  # Leave unset so TCOD applies its released default:
+  # ceil(2 * model.max_model_len / ulysses_sequence_parallel_size) = 10,752.
+  max_token_len_per_gpu: null
+  ulysses_sequence_parallel_size: 2
+  # This TCOD environment has no flash_attn wheel; SDPA is the supported
+  # Transformers fallback and leaves the released algorithm parameters intact.
+  trainer_config:
+    actor_rollout_ref:
+      model:
+        use_remove_padding: false
+        override_config: {attn_implementation: sdpa}
+      # TCOD's recommended next OOM mitigation: FSDP v2 with pinned CPU
+      # parameter/optimizer offload.  This preserves the training objective.
+      actor:
+        strategy: fsdp2
+        fsdp_config: {offload_policy: true, reshard_after_forward: true}
+monitor: {monitor_type: tensorboard}

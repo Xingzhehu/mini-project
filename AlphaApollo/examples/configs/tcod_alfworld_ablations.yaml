@@ -1,0 +1,13 @@
+# Run this matrix through examples/configs/tcod_alfworld.yaml by exporting the
+# listed environment variables.  `growth_interval=6` is the paper-aligned
+# default; 3 and 12 are the requested faster/slower schedule ablations.
+experiments:
+  - {name: vanilla, variant: vanilla, k_start: 1, growth_interval: 6}
+  - {name: f2b_k1_g3, variant: f2b, k_start: 1, growth_interval: 3}
+  - {name: f2b_k1_g6, variant: f2b, k_start: 1, growth_interval: 6}
+  - {name: f2b_k1_g12, variant: f2b, k_start: 1, growth_interval: 12}
+  - {name: f2b_k3_g6, variant: f2b, k_start: 3, growth_interval: 6}
+  - {name: b2f_k1_g3, variant: b2f, k_start: 1, growth_interval: 3}
+  - {name: b2f_k1_g6, variant: b2f, k_start: 1, growth_interval: 6}
+  - {name: b2f_k1_g12, variant: b2f, k_start: 1, growth_interval: 12}
+  - {name: b2f_k3_g6, variant: b2f, k_start: 3, growth_interval: 6}
