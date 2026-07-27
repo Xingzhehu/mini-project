@@ -1,12 +1,13 @@
-# Full pre-training teacher benchmark using the same TCOD ALFWorld evaluator
-# and released prompt protocol as the student post-training evaluations.
+# Full ALFWorld valid_unseen evaluation for one saved student checkpoint.
+# The checkpoint path and output name are supplied through environment variables,
+# allowing multiple checkpoints to be benchmarked concurrently.
 mode: bench
 project: ALFWORLD_TCOD_QWEN3
-name: teacher_pretrain_eval
+name: ${oc.env:EVAL_NAME}
 checkpoint_root_dir: ${oc.env:OUTPUT_ROOT}
 
 model:
-  model_path: ${oc.env:TEACHER_MODEL}
+  model_path: ${oc.env:STUDENT_MODEL}
   max_prompt_tokens: 10240
   max_response_tokens: 4096
 
@@ -18,23 +19,9 @@ cluster:
 buffer:
   explorer_input:
     eval_tasksets:
-      - name: alfworld_seen
-        storage_type: file
-        path: ${oc.env:ALFWORLD_DATA_DIR}/test.jsonl
-        split: test
-        format: {prompt_key: game_file}
-        rollout_args: {temperature: 0.4, top_p: 1.0, top_k: -1, logprobs: 0}
-        workflow_args: {max_env_steps: 30}
       - name: alfworld_unseen
         storage_type: file
         path: ${oc.env:ALFWORLD_DATA_DIR}/test_unseen.jsonl
-        split: test
-        format: {prompt_key: game_file}
-        rollout_args: {temperature: 0.4, top_p: 1.0, top_k: -1, logprobs: 0}
-        workflow_args: {max_env_steps: 30}
-      - name: alfworld_hard
-        storage_type: file
-        path: ${oc.env:ALFWORLD_DATA_DIR}/train_hard.jsonl
         split: test
         format: {prompt_key: game_file}
         rollout_args: {temperature: 0.4, top_p: 1.0, top_k: -1, logprobs: 0}
@@ -51,7 +38,7 @@ explorer:
     enforce_eager: true
     enable_prefix_caching: false
     enable_chunked_prefill: true
-    gpu_memory_utilization: 0.90
+    gpu_memory_utilization: 0.75
     dtype: bfloat16
     seed: 42
     enable_thinking: false

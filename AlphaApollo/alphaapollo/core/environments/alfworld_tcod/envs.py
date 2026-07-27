@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import threading
 from typing import Any, Dict, List, Tuple
 
 import numpy as np
@@ -53,6 +54,7 @@ class AlfWorldVectorEnv:
         self._data_sources: List[str] = ["alfworld"] * self.batch_size
         self._step_counts = np.zeros(self.batch_size, dtype=np.int32)
         self._active_count = 0
+        self._textworld_lock = threading.Lock()
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=min(self.batch_size, 64)
         )
@@ -77,21 +79,23 @@ class AlfWorldVectorEnv:
         game_file = kwargs.get("game_file")
         if not game_file:
             raise ValueError("ALFWorld reset requires env_kwargs.game_file")
-        env = _make_alfworld_env(game_file)
-        self._envs[index] = env
-        self._data_sources[index] = str(kwargs.get("data_source", "alfworld"))
-        observation, raw_info = env.reset()
+        with self._textworld_lock:
+            env = _make_alfworld_env(game_file)
+            self._envs[index] = env
+            self._data_sources[index] = str(kwargs.get("data_source", "alfworld"))
+            observation, raw_info = env.reset()
         task_description = extract_task(observation)
         history: List[str] = []
         prefix_len = int(kwargs.get("_tcod_prefix_len", 0))
         actions = list(kwargs.get("actions", []))
         done = False
 
-        for step, action in enumerate(actions[:prefix_len], start=1):
-            history.append(format_history(observation, step, action))
-            observation, _, done, raw_info = env.step(action)
-            if done:
-                break
+        with self._textworld_lock:
+            for step, action in enumerate(actions[:prefix_len], start=1):
+                history.append(format_history(observation, step, action))
+                observation, _, done, raw_info = env.step(action)
+                if done:
+                    break
 
         self._step_counts[index] = len(history)
         info = {
@@ -128,7 +132,8 @@ class AlfWorldVectorEnv:
         if env is None:
             raise RuntimeError("ALFWorld step called before reset")
         try:
-            observation, reward, done, raw_info = env.step(action)
+            with self._textworld_lock:
+                observation, reward, done, raw_info = env.step(action)
         except Exception as exc:
             # A malformed command must not poison the whole Ray rollout.
             observation, reward, done, raw_info = "", 0.0, True, {"state_error": str(exc)}

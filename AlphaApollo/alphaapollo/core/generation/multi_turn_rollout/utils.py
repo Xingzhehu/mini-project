@@ -84,14 +84,27 @@ def process_image(image, max_pixels: int = 2048 * 2048, min_pixels: int = 256 * 
 
 
 def adjust_batch(config, data: DataProto, mode="copy") -> DataProto:
-    world_size = config.trainer.n_gpus_per_node * config.trainer.nnodes
-    size_divisor_ref = config.actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu * world_size
+    is_tcod = str(config.algorithm.adv_estimator) == "tcod"
+    gpus_per_node = (
+        int(config.trainer.get("student_n_gpus_per_node", config.trainer.n_gpus_per_node))
+        if is_tcod
+        else int(config.trainer.n_gpus_per_node)
+    )
+    world_size = gpus_per_node * config.trainer.nnodes
     size_divisor_rollout = config.actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu * world_size
     if "multi_modal_inputs" in data.non_tensor_batch:
         size_divisor_actor = config.actor_rollout_ref.actor.ppo_mini_batch_size
     else:
         size_divisor_actor = config.actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu * world_size
-    size_divisor = np.lcm.reduce(np.array([size_divisor_ref, size_divisor_rollout, size_divisor_actor])).item()
+    size_divisors = [size_divisor_rollout, size_divisor_actor]
+    uses_reference_policy = (
+        config.algorithm.use_kl_in_reward
+        or config.actor_rollout_ref.actor.use_kl_loss
+    )
+    if uses_reference_policy:
+        size_divisor_ref = config.actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu * world_size
+        size_divisors.append(size_divisor_ref)
+    size_divisor = np.lcm.reduce(np.array(size_divisors)).item()
 
     # check if the batch size is divisible by the dp size, if not, delete the last few samples to make it divisible
     bs = len(data)
@@ -179,4 +192,3 @@ def filter_group_data(batch_list : List[Dict],
     tool_callings = tool_callings[keep_indices]
 
     return batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings
-

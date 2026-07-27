@@ -471,8 +471,8 @@ class RayPPOTrainer:
         self._validate_config()
         self._create_dataloader(train_dataset, val_dataset, collate_fn, train_sampler)
 
-    def _score_tcod_teacher(self, batch: DataProto):
-        """Score the exact unpadded student token sequence with the frozen teacher."""
+    def _submit_tcod_teacher(self, batch: DataProto):
+        """Submit teacher scoring early so it overlaps the student forward pass."""
         if "prompts" not in batch.batch:
             raise KeyError("TCOD requires `prompts` in the rollout batch for token alignment.")
         prompts = batch.batch["prompts"]
@@ -505,7 +505,12 @@ class RayPPOTrainer:
             "response_positions": response_positions,
             "response_width": response_width,
         }
-        teacher_values = ray.get(self.teacher_scorer.score.remote(payload))
+        return self.teacher_scorer.score.remote(payload)
+
+    def _collect_tcod_teacher(self, batch: DataProto, teacher_future):
+        """Collect an asynchronously submitted teacher score and attach it to the batch."""
+        teacher_values = ray.get(teacher_future)
+        response_mask = batch.batch["response_mask"].bool()
         teacher_log_probs = torch.tensor(
             teacher_values,
             dtype=batch.batch["old_log_probs"].dtype,
@@ -1212,6 +1217,11 @@ class RayPPOTrainer:
                             else:
                                 reward_tensor, reward_extra_infos_dict = compute_reward(batch, self.reward_fn)
 
+                    # The frozen teacher has a dedicated GPU and only depends on
+                    # rollout token ids.  Submit it before the student forward pass
+                    # so both independent log-prob computations run concurrently.
+                    teacher_future = self._submit_tcod_teacher(batch) if self.is_tcod else None
+
                     # recompute old_log_probs
                     with _timer("old_log_prob", timing_raw):
                         old_log_prob = self.actor_rollout_wg.compute_log_prob(batch)
@@ -1226,7 +1236,7 @@ class RayPPOTrainer:
 
                         if self.is_tcod:
                             with _timer("teacher_log_prob", timing_raw):
-                                batch, teacher_metrics = self._score_tcod_teacher(batch)
+                                batch, teacher_metrics = self._collect_tcod_teacher(batch, teacher_future)
                             metrics.update(teacher_metrics)
 
                         if "rollout_log_probs" in batch.batch.keys():
