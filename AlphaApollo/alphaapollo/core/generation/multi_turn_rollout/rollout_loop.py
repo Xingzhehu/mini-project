@@ -65,6 +65,18 @@ class TCODCurriculumScheduler:
             prepared.append(record)
         return prepared, k
 
+    def student_turn_limit(self, global_step: int, is_train: bool) -> int:
+        """Return the maximum number of generated turns for this rollout.
+
+        F2B distils the first ``k`` student turns.  B2F is different: it
+        replays an expert checkpoint and then lets the student continue until
+        the normal environment cap, exactly as the released TCOD workflow does.
+        """
+
+        if self.enabled and is_train and self.variant == "b2f":
+            return self.max_env_steps
+        return self.depth(global_step, is_train)
+
 class TrajectoryCollector:
     def __init__(self, config, tokenizer: PreTrainedTokenizer, processor=None):
         """
@@ -99,36 +111,38 @@ class TrajectoryCollector:
             dict: Contains processed input data such as input_ids, attention_mask, etc.
         """
 
-        raw_prompt = gen_batch.non_tensor_batch['raw_prompt'][item]
         data_source = gen_batch.non_tensor_batch['data_source'][item]
         
         # Get observation components
         obs_texts = obs.get('text', None)
+        obs_messages = obs.get('messages', None)
         obs_images = obs.get('image', None)
         obs_anchors = obs.get('anchor', None)
         obs_text = obs_texts[item] if obs_texts is not None else None
+        messages = obs_messages[item] if obs_messages is not None else None
         obs_image = obs_images[item] if obs_images is not None else None
         obs_anchor = obs_anchors[item] if obs_anchors is not None else None
         is_multi_modal = obs_image is not None
 
         _obs_anchor = torch_to_numpy(obs_anchor, is_object=True) if isinstance(obs_anchor, torch.Tensor) else obs_anchor
 
-        # Build chat structure
-        # obs_content = raw_prompt[0]['content']
-        # if '<image>' in obs_content: 
-        #     obs_content = obs_content.replace('<image>', '')
-
-        # Build chat structure
-        obs_content = ''
-        if obs_text is not None:
-            obs_content += obs_text
+        # Native TCOD supplies the complete conversation accumulated by its
+        # environment manager.  Other environments retain the historical
+        # single-user-message behavior.
+        if messages is not None:
+            chat = list(messages)
+            if not chat or chat[-1].get("role") != "user":
+                raise ValueError("Environment chat history must end in the current user prompt.")
         else:
-            print(f"Warning: No text observation found!")
-        
-        chat = np.array([{
-            "content": obs_content,
-            "role": "user",
-        }])
+            obs_content = ''
+            if obs_text is not None:
+                obs_content += obs_text
+            else:
+                print(f"Warning: No text observation found!")
+            chat = [{
+                "content": obs_content,
+                "role": "user",
+            }]
         
         # Apply chat template
         prompt_with_chat_template = self.tokenizer.apply_chat_template(
@@ -210,7 +224,7 @@ class TrajectoryCollector:
         })
 
         if self.config.data.get('return_raw_chat', False):
-            row_dict['raw_prompt'] = chat.tolist()
+            row_dict['raw_prompt'] = chat
         
         return row_dict
 
@@ -363,9 +377,15 @@ class TrajectoryCollector:
         episode_lengths = np.zeros(batch_size, dtype=np.float32)
         episode_rewards = np.zeros(batch_size, dtype=np.float32)
         tool_callings = np.zeros(batch_size, dtype=np.float32)
-        # F2B/B2F collect exactly the curriculum depth of *student* turns.
-        # Validation and vanilla distillation always use the full episode cap.
-        max_student_turns = curriculum_k if self.tcod_scheduler.enabled else self.config.env.max_steps
+        # F2B collects its curriculum-depth window.  B2F instead replays an
+        # expert prefix and rolls the resulting state out to the normal episode
+        # cap; the vector environment marks each sample done once its combined
+        # expert + student turns reach that cap.
+        max_student_turns = (
+            self.tcod_scheduler.student_turn_limit(training_step, is_train)
+            if self.tcod_scheduler.enabled
+            else self.config.env.max_steps
+        )
         expert_prefix_lens = np.array(
             [int(info.get("expert_prefix_len", 0)) for info in infos], dtype=np.int32
         )

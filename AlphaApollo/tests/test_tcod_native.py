@@ -43,10 +43,12 @@ def test_f2b_and_b2f_temporal_schedule_boundaries():
     assert f2b.depth(999, True) == 30
     f2b_kwargs, k = f2b.prepare_reset_kwargs([{"actions": ["a"] * 8}], 12, True)
     assert (k, f2b_kwargs[0]["_tcod_prefix_len"]) == (3, 0)
+    assert f2b.student_turn_limit(12, True) == 3
 
     b2f = TCODCurriculumScheduler(_config("b2f"))
     b2f_kwargs, k = b2f.prepare_reset_kwargs([{"actions": ["a"] * 8}], 12, True)
     assert (k, b2f_kwargs[0]["_tcod_prefix_len"]) == (3, 5)
+    assert b2f.student_turn_limit(12, True) == 30
     validation_kwargs, validation_k = b2f.prepare_reset_kwargs([{"actions": ["a"] * 8}], 12, False)
     assert validation_k == 30
     assert validation_kwargs[0]["_tcod_prefix_len"] == 0

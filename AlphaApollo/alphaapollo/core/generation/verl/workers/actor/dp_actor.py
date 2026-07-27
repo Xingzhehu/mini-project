@@ -39,7 +39,16 @@ from verl.utils.ulysses import gather_outpus_and_unpad, ulysses_pad_and_slice_in
 from verl.workers.actor import BasePPOActor
 
 if is_cuda_available:
-    from flash_attn.bert_padding import index_first_axis, pad_input, rearrange, unpad_input
+    try:
+        from flash_attn.bert_padding import index_first_axis, pad_input, rearrange, unpad_input
+    except ImportError:
+        def _flash_attn_required(*args, **kwargs):
+            raise RuntimeError(
+                "flash-attn is required only when actor.use_remove_padding=true. "
+                "Set it to false or install flash-attn."
+            )
+
+        index_first_axis = pad_input = rearrange = unpad_input = _flash_attn_required
 elif is_npu_available:
     from transformers.integrations.npu_flash_attention import index_first_axis, pad_input, rearrange, unpad_input
 

@@ -142,20 +142,17 @@ class BaseInferenceModel(InferenceModel):
             and self.config.max_prompt_tokens is not None
             and len(token_ids) > self.config.max_prompt_tokens
         ):
-            self.logger.warning(f"Prompt was truncated to {self.config.max_prompt_tokens} tokens")
-            token_ids = token_ids[: self.config.max_prompt_tokens + 1]  # leave one for response
-            return [
-                Experience(
-                    tokens=token_ids,
-                    logprobs=torch.zeros(1, dtype=torch.float32),
-                    prompt_length=len(token_ids) - 1,
-                    prompt_text=self.tokenizer.decode(token_ids[:-1]),
-                    response_text=self.tokenizer.decode(token_ids[-1]),
-                    truncate_status="prompt_truncated",
-                    reward=0.0,
-                )
-                for _ in range(kwargs.get("n", 1))
-            ], False
+            self.logger.warning(
+                f"Prompt was left-truncated to the most recent "
+                f"{self.config.max_prompt_tokens} tokens"
+            )
+            # Multi-turn agents need the newest observation and action space, which
+            # are at the end of the rendered chat prompt.  Keep that suffix and let
+            # the inference backend generate a real response.  Returning a synthetic
+            # Experience here would skip generation entirely and feed a prompt token
+            # to the environment as though it were the model response.
+            token_ids = token_ids[-self.config.max_prompt_tokens :]
+            return token_ids, True
         return token_ids, True
 
     async def convert_messages_to_experience(

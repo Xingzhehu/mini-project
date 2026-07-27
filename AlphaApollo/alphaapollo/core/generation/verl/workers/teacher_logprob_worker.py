@@ -29,7 +29,10 @@ class TeacherLogprobWorker:
                 "TeacherLogprobWorker currently uses one dedicated GPU; set teacher.tensor_parallel_size=1."
             )
         self._torch = torch
-        self.device = torch.device("cuda")
+        self.device = torch.device("cuda:0")
+        self.score_micro_batch_size = int(config.get("score_micro_batch_size", 1))
+        if self.score_micro_batch_size < 1:
+            raise ValueError("teacher.score_micro_batch_size must be positive.")
         memory_fraction = float(config.get("gpu_memory_utilization", 0.90))
         if not 0.0 < memory_fraction <= 1.0:
             raise ValueError("teacher.gpu_memory_utilization must be in (0, 1].")
@@ -68,28 +71,41 @@ class TeacherLogprobWorker:
             return []
         if any(len(sequence) <= prompt_length for sequence, prompt_length in zip(sequences, prompt_lengths)):
             raise ValueError("TCOD teacher received a trajectory without a response token.")
-        max_length = max(len(sequence) for sequence in sequences)
-        input_ids = torch.full((len(sequences), max_length), self.pad_token_id, dtype=torch.long, device=self.device)
-        attention_mask = torch.zeros_like(input_ids)
-        for index, sequence in enumerate(sequences):
-            if max(sequence) >= self.model.config.vocab_size:
-                raise ValueError("Student token id is outside the teacher vocabulary.")
-            input_ids[index, : len(sequence)] = torch.tensor(sequence, dtype=torch.long, device=self.device)
-            attention_mask[index, : len(sequence)] = 1
-
-        with torch.inference_mode():
-            logits = self.model(input_ids=input_ids, attention_mask=attention_mask).logits[:, :-1, :]
-            token_log_probs = torch.log_softmax(logits, dim=-1).gather(
-                -1, input_ids[:, 1:].unsqueeze(-1)
-            ).squeeze(-1)
-
         result = [[0.0] * response_width for _ in sequences]
-        for index, (prompt_length, positions) in enumerate(zip(prompt_lengths, response_positions)):
-            expected = len(sequences[index]) - prompt_length
-            if expected != len(positions):
-                raise ValueError("Teacher response length does not match the student response mask.")
-            for offset, response_position in enumerate(positions):
-                # Token at sequence[prompt_length + offset] is predicted by
-                # logits at prompt_length + offset - 1.
-                result[index][response_position] = float(token_log_probs[index, prompt_length + offset - 1].item())
+        for start in range(0, len(sequences), self.score_micro_batch_size):
+            stop = min(start + self.score_micro_batch_size, len(sequences))
+            chunk = sequences[start:stop]
+            max_length = max(len(sequence) for sequence in chunk)
+            input_ids = torch.full(
+                (len(chunk), max_length), self.pad_token_id,
+                dtype=torch.long, device=self.device,
+            )
+            attention_mask = torch.zeros_like(input_ids)
+            for local_index, sequence in enumerate(chunk):
+                if max(sequence) >= self.model.config.vocab_size:
+                    raise ValueError("Student token id is outside the teacher vocabulary.")
+                input_ids[local_index, : len(sequence)] = torch.tensor(
+                    sequence, dtype=torch.long, device=self.device
+                )
+                attention_mask[local_index, : len(sequence)] = 1
+
+            with torch.inference_mode():
+                logits = self.model(input_ids=input_ids, attention_mask=attention_mask).logits[:, :-1, :]
+                token_log_probs = torch.log_softmax(logits, dim=-1).gather(
+                    -1, input_ids[:, 1:].unsqueeze(-1)
+                ).squeeze(-1)
+
+            for local_index, global_index in enumerate(range(start, stop)):
+                prompt_length = prompt_lengths[global_index]
+                positions = response_positions[global_index]
+                expected = len(sequences[global_index]) - prompt_length
+                if expected != len(positions):
+                    raise ValueError("Teacher response length does not match the student response mask.")
+                for offset, response_position in enumerate(positions):
+                    # Token at sequence[prompt_length + offset] is predicted by
+                    # logits at prompt_length + offset - 1.
+                    result[global_index][response_position] = float(
+                        token_log_probs[local_index, prompt_length + offset - 1].item()
+                    )
+            del logits, token_log_probs, input_ids, attention_mask
         return result

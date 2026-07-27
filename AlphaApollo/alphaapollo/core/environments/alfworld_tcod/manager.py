@@ -28,6 +28,14 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
         self._infos: List[Dict[str, Any]] = []
         self._histories: List[List[str]] = []
         self._task_descriptions: List[str] = []
+        # TCOD's released workflow keeps two complementary histories:
+        # ``_histories`` is the two-entry, environment-state summary embedded in
+        # the current user prompt, while ``_memories`` is the complete sequence
+        # of prior user prompts and student responses passed to the chat
+        # template.  Expert actions replayed for B2F belong only to the former,
+        # matching the released checkpoint workflow.
+        self._memories: List[List[Dict[str, str]]] = []
+        self._current_prompts: List[str] = []
 
     def reset(self, kwargs: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         observations, infos = self.envs.reset(kwargs=kwargs)
@@ -35,6 +43,7 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
         self._infos = list(infos)
         self._histories = [list(info["history"]) for info in infos]
         self._task_descriptions = [info["task_description"] for info in infos]
+        self._memories = [[] for _ in infos]
         return self._build_observations(init=True), infos
 
     def _build_prompt(self, index: int) -> str:
@@ -59,13 +68,27 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
         )
 
     def _build_observations(self, init: bool = False) -> Dict[str, Any]:
+        self._current_prompts = [
+            self._build_prompt(index) for index in range(len(self._observations))
+        ]
         return {
-            "text": [self._build_prompt(index) for index in range(len(self._observations))],
+            "text": list(self._current_prompts),
+            # Do not mutate ``_memories`` here: the user prompt becomes part of
+            # persistent context only after the model has actually generated a
+            # response for it.  This is the same append order as Trinity TCOD.
+            "messages": [
+                [*self._memories[index], {"role": "user", "content": prompt}]
+                for index, prompt in enumerate(self._current_prompts)
+            ],
             "image": None,
             "anchor": list(self._observations),
         }
 
     def step(self, text_actions: List[str]):
+        if len(text_actions) != len(self._current_prompts):
+            raise ValueError(
+                "ALFWorld received an action batch that does not match its current prompts."
+            )
         actions: List[str] = []
         valids: List[bool] = []
         admissible: List[bool] = []
@@ -77,6 +100,15 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
             valids.append(valid)
             commands = self._infos[index].get("admissible_commands", [])
             admissible.append(bool(valid and action in commands))
+            # Keep the unmodified student response, including its reasoning,
+            # because the next TCOD turn conditions on the complete chat
+            # history.  The environment itself only receives the parsed action.
+            self._memories[index].extend(
+                [
+                    {"role": "user", "content": self._current_prompts[index]},
+                    {"role": "assistant", "content": text_action},
+                ]
+            )
 
         observations, rewards, dones, infos = self.envs.step(actions)
         self._observations = list(observations)

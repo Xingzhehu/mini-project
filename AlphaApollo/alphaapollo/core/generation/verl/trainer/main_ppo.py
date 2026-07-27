@@ -20,8 +20,8 @@ import os
 import hydra
 import ray
 
-from verl.trainer.ppo.ray_trainer import RayPPOTrainer
-from verl.trainer.ppo.reward import load_reward_manager
+from alphaapollo.core.generation.verl.trainer.ppo.ray_trainer import RayPPOTrainer
+from alphaapollo.core.generation.verl.trainer.ppo.reward import load_reward_manager
 
 
 @hydra.main(config_path="config", config_name="ppo_trainer", version_base=None)
@@ -33,7 +33,7 @@ def run_ppo(config) -> None:
     if not ray.is_initialized():
         # this is for local ray cluster
         ray.init(
-            runtime_env={"env_vars": {"TOKENIZERS_PARALLELISM": "true", "NCCL_DEBUG": "WARN", "VLLM_LOGGING_LEVEL": "WARN", "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "true"}},
+            runtime_env={"env_vars": {"TOKENIZERS_PARALLELISM": "true", "NCCL_DEBUG": "WARN", "VLLM_LOGGING_LEVEL": "WARN", "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "true", "TMPDIR": os.environ.get("TMPDIR", "/tmp"), "TENSORBOARD_DIR": os.environ.get("TENSORBOARD_DIR", "tensorboard_log")}},
             num_cpus=config.ray_init.num_cpus,
         )
 
@@ -49,7 +49,7 @@ class TaskRunner:
 
         from omegaconf import OmegaConf
 
-        from verl.utils.fs import copy_to_local
+        from alphaapollo.core.generation.verl.utils.fs import copy_to_local
 
         pprint(OmegaConf.to_container(config, resolve=True))  # resolve=True will eval symbol values
         OmegaConf.resolve(config)
@@ -61,7 +61,7 @@ class TaskRunner:
         envs, val_envs = make_envs(config)
 
         # instantiate tokenizer
-        from verl.utils import hf_processor, hf_tokenizer
+        from alphaapollo.core.generation.verl.utils import hf_processor, hf_tokenizer
 
         trust_remote_code = config.data.get("trust_remote_code", False)
         tokenizer = hf_tokenizer(local_path, trust_remote_code=trust_remote_code)
@@ -75,7 +75,7 @@ class TaskRunner:
         if tcod_enabled:
             if not config.get("teacher") or not config.teacher.get("model_path"):
                 raise ValueError("algorithm.adv_estimator=tcod requires teacher.model_path")
-            from verl.workers.teacher_logprob_worker import TeacherLogprobWorker, tokenizer_fingerprint
+            from alphaapollo.core.generation.verl.workers.teacher_logprob_worker import TeacherLogprobWorker, tokenizer_fingerprint
 
             teacher_config = OmegaConf.to_container(config.teacher, resolve=True)
             teacher_scorer = ray.remote(TeacherLogprobWorker).options(
@@ -85,7 +85,7 @@ class TaskRunner:
 
         # vllm early verify
         if config.actor_rollout_ref.rollout.name in ["vllm"]:
-            from verl.utils.vllm_utils import is_version_ge
+            from alphaapollo.core.generation.verl.utils.vllm_utils import is_version_ge
 
             if config.actor_rollout_ref.model.get("lora_rank", 0) > 0:
                 if not is_version_ge(pkg="vllm", minver="0.7.3"):
@@ -94,16 +94,16 @@ class TaskRunner:
         # define worker classes
         if config.actor_rollout_ref.actor.strategy in ["fsdp", "fsdp2"]:
             assert config.critic.strategy in ["fsdp", "fsdp2"]
-            from verl.single_controller.ray import RayWorkerGroup
-            from verl.workers.fsdp_workers import ActorRolloutRefWorker, AsyncActorRolloutRefWorker, CriticWorker
+            from alphaapollo.core.generation.verl.single_controller.ray import RayWorkerGroup
+            from alphaapollo.core.generation.verl.workers.fsdp_workers import ActorRolloutRefWorker, AsyncActorRolloutRefWorker, CriticWorker
 
             actor_rollout_cls = AsyncActorRolloutRefWorker if config.actor_rollout_ref.rollout.mode == "async" else ActorRolloutRefWorker
             ray_worker_group_cls = RayWorkerGroup
 
         elif config.actor_rollout_ref.actor.strategy == "megatron":
             assert config.actor_rollout_ref.actor.strategy == config.critic.strategy
-            from verl.single_controller.ray.megatron import NVMegatronRayWorkerGroup
-            from verl.workers.megatron_workers import ActorRolloutRefWorker, CriticWorker
+            from alphaapollo.core.generation.verl.single_controller.ray.megatron import NVMegatronRayWorkerGroup
+            from alphaapollo.core.generation.verl.workers.megatron_workers import ActorRolloutRefWorker, CriticWorker
 
             actor_rollout_cls = ActorRolloutRefWorker
             ray_worker_group_cls = NVMegatronRayWorkerGroup
@@ -111,7 +111,7 @@ class TaskRunner:
         else:
             raise NotImplementedError
 
-        from verl.trainer.ppo.ray_trainer import ResourcePoolManager, Role
+        from alphaapollo.core.generation.verl.trainer.ppo.ray_trainer import ResourcePoolManager, Role
 
         role_worker_mapping = {
             Role.ActorRollout: ray.remote(actor_rollout_cls),
@@ -145,9 +145,9 @@ class TaskRunner:
         # - The reward type depends on the tag of the data
         if config.reward_model.enable:
             if config.reward_model.strategy in ["fsdp", "fsdp2"]:
-                from verl.workers.fsdp_workers import RewardModelWorker
+                from alphaapollo.core.generation.verl.workers.fsdp_workers import RewardModelWorker
             elif config.reward_model.strategy == "megatron":
-                from verl.workers.megatron_workers import RewardModelWorker
+                from alphaapollo.core.generation.verl.workers.megatron_workers import RewardModelWorker
             else:
                 raise NotImplementedError
             role_worker_mapping[Role.RewardModel] = ray.remote(RewardModelWorker)
@@ -177,7 +177,7 @@ class TaskRunner:
         from alphaapollo.core.generation.multi_turn_rollout import TrajectoryCollector
         traj_collector = TrajectoryCollector(config=config, tokenizer=tokenizer, processor=processor)
 
-        from verl.utils.dataset.rl_dataset import collate_fn
+        from alphaapollo.core.generation.verl.utils.dataset.rl_dataset import collate_fn
 
         train_dataset = create_rl_dataset(config.data.train_files, config.data, tokenizer, processor)
         val_dataset = create_rl_dataset(config.data.val_files, config.data, tokenizer, processor)
@@ -224,10 +224,10 @@ def create_rl_dataset(data_paths, data_config, tokenizer, processor):
     """
     from torch.utils.data import Dataset
 
-    from verl.utils.dataset.rl_dataset import RLHFDataset
+    from alphaapollo.core.generation.verl.utils.dataset.rl_dataset import RLHFDataset
 
     if "custom_cls" in data_config and data_config.custom_cls.get("path", None) is not None:
-        from verl.utils.import_utils import load_extern_type
+        from alphaapollo.core.generation.verl.utils.import_utils import load_extern_type
 
         dataset_cls = load_extern_type(data_config.custom_cls.path, data_config.custom_cls.name)
         if not issubclass(dataset_cls, Dataset):
